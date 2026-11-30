@@ -41,7 +41,6 @@ export class MSRPSession extends EventEmitter{
         this._contact = null
         this._from_tag = null
         this._to_tag = null
-        this._msgHistory = []
         this.target_addr = []
         this.my_addr = []
         this.credentials = {
@@ -774,14 +773,6 @@ export class MSRPSession extends EventEmitter{
             msgObj.addHeader('Authorization', auth.toString())
         }
 
-        //--------------------------------
-        let str = msgObj.toString()
-        let result = []
-        for (var i=0; i<str.length; i++) {
-            result.push(str.charCodeAt(i).toString(16))
-        }
-        //-----------------------------------
-
         this._connection.send(msgObj.toString())
     }
 
@@ -818,9 +809,6 @@ export class MSRPSession extends EventEmitter{
 
             msgObj.direction = 'incoming'
             this.emit('newMessage', msgObj)
-
-            this._msgHistory.push(msgObj)
-            this.emit('msgHistoryUpdate', this._msgHistory)
         }
         if (msgObj.code === 480) {
             this._close()
@@ -1208,24 +1196,11 @@ export class MSRPSession extends EventEmitter{
         // msgObj.addHeader('From', this._from_tag)
         msgObj.body = message
 
-        //--------------------------------
-        let str = msgObj.toString()
-        console.log(str)
-        let result = []
-        for (var i=0; i<str.length; i++) {
-            result.push(str.charCodeAt(i).toString(16))
-        }
-        console.log(result)
-        //-----------------------------------
-
         this._connection.send(msgObj.toString())
 
         msgObj.direction = 'outgoing'
 
         this.emit('newMessage', msgObj)
-        this._msgHistory.push(msgObj)
-
-        this.emit('msgHistoryUpdate', this._msgHistory)
     }
 
     _sendOk (msgObj) {

@@ -213,6 +213,8 @@ export class MSRPModule {
     private isMSRPInitializingValue: boolean | undefined
 
     private conversationsMap: Map<string, MSRPConversationState> = new Map()
+    /** Conversations the current user left: late events must not bring them back. */
+    private leftConversationIds: Set<string> = new Set()
 
     private pendingUploads: Map<string, PendingPromise<MSRPUploadResult>> = new Map()
     private pendingFileAccessRequests: Map<string, PendingPromise<string>> = new Map()
@@ -935,12 +937,20 @@ export class MSRPModule {
     /** The server returns the own read pointer only on the next sync. */
     private setCurrentUserReadPointer (conversationId: number, pointer: string | null) {
         const conversation = this.conversationsMap.get(String(conversationId))
-        if (!conversation || conversation.currentUserLastReadMessageId === pointer) return
-        conversation.currentUserLastReadMessageId = pointer
+        if (conversation?.currentUserLastReadMessageId === pointer) return
+        if (conversation) conversation.currentUserLastReadMessageId = pointer
+        // Also for unknown conversations: the app may have them from elsewhere.
         this.context.emit('msrpConversationUpdated', {
-            conversation_id: conversation.conversation_id,
+            conversation_id: conversation?.conversation_id ?? conversationId,
             patch: { currentUserLastReadMessageId: pointer }
         })
+    }
+
+    /** Without a known own role the server decides. */
+    private canManageConversation (conversation: MSRPConversationState | undefined): boolean {
+        if (!conversation || conversation.partial) return true
+        const myRole = conversation.currentUserRole || 'assigned'
+        return myRole === 'in_charge' || myRole === 'manager'
     }
 
     /**
@@ -955,10 +965,8 @@ export class MSRPModule {
         const conversationId = this.toConversationId(conversationRef)
         if (conversationId === null) return false
         const conversation = this.conversationsMap.get(String(conversationId))
-        if (!conversation || this.isConversationClosed(conversation)) return false
-
-        const myRole = conversation.currentUserRole || 'assigned'
-        if (myRole !== 'in_charge' && myRole !== 'manager') return false
+        if (this.isConversationClosed(conversation)) return false
+        if (!this.canManageConversation(conversation)) return false
 
         return this.sendEvent(this.buildCloseConversationEvent(conversationId, reason, cause))
     }
@@ -975,9 +983,8 @@ export class MSRPModule {
         const conversationId = this.toConversationId(conversationRef)
         if (conversationId === null) return false
         const conversation = this.conversationsMap.get(String(conversationId))
-        const myRole = conversation?.currentUserRole || 'assigned'
-        if (myRole !== 'in_charge' && myRole !== 'manager') {
-            console.warn('Not authorized to change roles (role:', myRole, ')')
+        if (!this.canManageConversation(conversation)) {
+            console.warn('Not authorized to change roles (role:', conversation?.currentUserRole, ')')
             return false
         }
         return this.sendEvent(this.buildMemberEvent(conversationId, targetUri, 'join', newRole))
@@ -990,23 +997,23 @@ export class MSRPModule {
     }
 
     public rejectInvite (conversationRef: MSRPConversationRef): boolean {
-        const conversationId = this.toConversationId(conversationRef)
-        if (conversationId === null) return false
-        const sent = this.sendEvent(this.buildMemberEvent(conversationId, this.getUserUri(), 'leave'))
-        if (sent && this.conversationsMap.delete(String(conversationId))) {
-            this.context.emit('msrpConversationRemoved', { conversation_id: conversationId })
-        }
-        return sent
+        return this.leaveAsCurrentUser(conversationRef)
     }
 
     public leaveConversation (conversationRef: MSRPConversationRef): boolean {
+        return this.leaveAsCurrentUser(conversationRef)
+    }
+
+    private leaveAsCurrentUser (conversationRef: MSRPConversationRef): boolean {
         const conversationId = this.toConversationId(conversationRef)
         if (conversationId === null) return false
         const sent = this.sendEvent(this.buildMemberEvent(conversationId, this.getUserUri(), 'leave'))
-        if (sent && this.conversationsMap.delete(String(conversationId))) {
+        if (!sent) return false
+        this.leftConversationIds.add(String(conversationId))
+        if (this.conversationsMap.delete(String(conversationId))) {
             this.context.emit('msrpConversationRemoved', { conversation_id: conversationId })
         }
-        return sent
+        return true
     }
 
     /**
@@ -1300,6 +1307,7 @@ export class MSRPModule {
                 messagesByConversation[String(conv.conversation_id)] = historicalMessages
             }
 
+            this.leftConversationIds.delete(key)
             this.upsertConversationState(key, {
                 conversation_id: conv.conversation_id,
                 creator: creator ?? null,
@@ -1328,6 +1336,7 @@ export class MSRPModule {
 
         if (this.conversationsMap.has(conversationId)) return
 
+        this.leftConversationIds.delete(conversationId)
         const userUri = this.getUserUri()
         this.upsertConversationState(conversationId, {
             conversation_id: event.conversation_id,
@@ -1350,11 +1359,14 @@ export class MSRPModule {
         const conversationId = this.conversationIdOf(event)
         if (!conversationId) return
 
-        const conversation = this.conversationsMap.get(conversationId)
+        const relatesTo = event.content?.[MSRP_RELATION.RELATES_TO]
+        const isEdit = relatesTo?.rel_type === MSRP_RELATION.REPLACE && !!relatesTo.event_id
+        if (!isEdit && !messageHasContent(event.content)) return
+
+        const conversation = this.ensureConversation(conversationId, event)
         if (!conversation) return
 
-        const relatesTo = event.content?.[MSRP_RELATION.RELATES_TO]
-        if (relatesTo?.rel_type === MSRP_RELATION.REPLACE && relatesTo.event_id) {
+        if (isEdit) {
             const newContent = event.content?.[MSRP_RELATION.NEW_CONTENT] ?? { content: event.content?.content }
             conversation.updated_at = event.origin_server_ts || Date.now()
             this.context.emit('msrpMessageEdited', {
@@ -1366,8 +1378,6 @@ export class MSRPModule {
             })
             return
         }
-
-        if (!messageHasContent(event.content)) return
 
         conversation.updated_at = event.origin_server_ts || Date.now()
 
@@ -1506,7 +1516,7 @@ export class MSRPModule {
         const conversationId = this.conversationIdOf(event)
         if (!conversationId) return
 
-        const conversation = this.conversationsMap.get(conversationId)
+        const conversation = this.ensureConversation(conversationId, event)
         if (!conversation) return
 
         if (conversation.state_events?.[MSRP_STATE_CLOSED]) {
@@ -1540,7 +1550,7 @@ export class MSRPModule {
         const conversationId = this.conversationIdOf(event)
         if (!conversationId) return
 
-        const conversation = this.conversationsMap.get(conversationId)
+        const conversation = this.ensureConversation(conversationId, event)
         if (!conversation) return
 
         if (!conversation.state_events) conversation.state_events = {}
@@ -1658,6 +1668,7 @@ export class MSRPModule {
             conversation.members.add(state_key)
             conversation.memberRoles.set(state_key, role)
             if (isCurrentUser) {
+                this.leftConversationIds.delete(conversationId)
                 conversation.currentUserStatus = 'join'
                 conversation.currentUserRole = role
                 const pointer = this.readLastReadEventIdFromMemberContent(content)
@@ -1671,10 +1682,12 @@ export class MSRPModule {
             if (isCurrentUser) {
                 conversation.currentUserStatus = 'leave'
                 this.conversationsMap.delete(conversationId)
+                this.leftConversationIds.add(conversationId)
                 removedSelf = true
             }
         } else if (membership === 'invite') {
             if (!isCurrentUser) return
+            this.leftConversationIds.delete(conversationId)
             conversation.currentUserStatus = 'invite'
             conversation.memberRoles.set(state_key, role)
         }
@@ -1750,6 +1763,46 @@ export class MSRPModule {
 
     private upsertConversationState (key: string, data: MSRPConversationState) {
         this.conversationsMap.set(key, { ...data })
+    }
+
+    /** Conversation of an incoming event; one missing from the map gets a minimal `partial` state. */
+    private ensureConversation (conversationId: string, event: any): MSRPConversationState | null {
+        const existing = this.conversationsMap.get(conversationId)
+        if (existing) return existing
+        if (this.leftConversationIds.has(conversationId)) return null
+
+        const userUri = this.getUserUri()
+        const members = new Set<string>()
+        const memberRoles = new Map<string, MSRPMemberRole>()
+        if (userUri) {
+            members.add(userUri)
+            memberRoles.set(userUri, 'assigned')
+        }
+        const sender = typeof event.sender === 'string' ? event.sender : ''
+        if (sender && this.extractSipUser(sender) !== this.extractSipUser(userUri)) {
+            members.add(sender)
+            memberRoles.set(sender, 'assigned')
+        }
+
+        const ts = event.origin_server_ts || Date.now()
+        const conversation: MSRPConversationState = {
+            conversation_id: this.toConversationId(conversationId) ?? event.conversation_id,
+            creator: null,
+            members,
+            memberRoles,
+            currentUserRole: 'assigned',
+            currentUserStatus: 'join',
+            state_events: {},
+            created_at: ts,
+            updated_at: ts,
+            tags: [],
+            partial: true
+        }
+        this.conversationsMap.set(conversationId, conversation)
+        this.context.emit('msrpConversationCreated', {
+            conversation: this.snapshotConversation(conversation)
+        })
+        return conversation
     }
 
     private toConversationId (ref: MSRPConversationRef | null | undefined): number | null {

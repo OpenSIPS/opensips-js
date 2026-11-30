@@ -101,6 +101,8 @@ export interface MSRPConversationState {
      * Compared by normalized (lowercase, trimmed) `name`.
      */
     tags?: MSRPTag[]
+    /** Created from a live event, not from the sync: members and roles are a guess. */
+    partial?: boolean
 }
 
 export interface MSRPUploadResult {

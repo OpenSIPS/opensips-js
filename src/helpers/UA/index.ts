@@ -355,11 +355,6 @@ export default class UAExtended extends UAConstructor implements UAExtendedInter
      * new MSRPSession
      */
     newMSRPSession (session: MSRPSession, data: object) {
-        // Listening for message history update
-        session.on('msgHistoryUpdate', (obj) => {
-            console.log(obj)
-        })
-
         this._msrp_sessions[session.id] = session
         this.emit('newMSRPSession', data)
     }
