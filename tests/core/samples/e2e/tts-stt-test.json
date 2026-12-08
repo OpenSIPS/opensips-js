@@ -65,7 +65,7 @@
             "type": "dial",
             "data": {
               "payload": {
-                "target": "36"
+                "target": "40"
               },
               "customSharedEvent": "call_initiated"
             }

@@ -118,7 +118,7 @@ export default class TtsSttJsScenario extends TestScenariosBuilder {
                         waitForBeforeLogin: 'callee_registered'
                     }),
                     this.dial({
-                        payload: { target: '36' },
+                        payload: { target: '40' },
                         customSharedEvent: 'call_initiated'
                     })
                 ]),
@@ -219,9 +219,9 @@ export default class TtsSttJsScenario extends TestScenariosBuilder {
     /**
      * Overrides the base runner to add JS-only orchestration and validation.
      *
-     * NOTE on timing: `runScenarios()` resolves as soon as the scenarios are set
-     * up — the actual call then proceeds asynchronously via the event bus. So we
-     * run a monitor loop that, WHILE the call is live, (1) measures the hold
+     * NOTE on timing: `runScenarios()` resolves only once every scenario has
+     * completed (i.e. after the call). So the monitor loop is started in parallel
+     * with it, not after it: WHILE the call is live it (1) measures the hold
      * duration from the markers participant 1 stamps into the context and injects
      * a human-readable `hold_duration_text` back into the context (which the
      * representative then speaks), and (2) tracks the transcript until it settles.
@@ -240,13 +240,20 @@ export default class TtsSttJsScenario extends TestScenariosBuilder {
             speechProvider ?? this.speechProvider
         )
 
-        await manager.runScenarios()
+        let scenariosFinished = false
+        const scenariosDone = manager.runScenarios().finally(() => {
+            scenariosFinished = true
+        })
 
-        const { transcript, holdMs } = await this.monitorCall(manager, {
+        const monitor = this.monitorCall(manager, {
             timeoutMs: 90000,
             transcriptStableMs: 2500,
-            pollMs: 25
+            pollMs: 25,
+            isFinished: () => scenariosFinished
         })
+
+        await Promise.all([ scenariosDone, monitor ])
+        const { transcript, holdMs } = await monitor
 
         this.assertTranscript(transcript)
         this.assertHold(holdMs)
@@ -258,11 +265,17 @@ export default class TtsSttJsScenario extends TestScenariosBuilder {
      * (stamped by participant 1's hold/unhold), writes `hold_duration_text` back
      * into the context so the representative can speak it, and tracks the
      * transcript until it stops changing. Resolves once both the transcript has
-     * settled and the hold has been measured, or on timeout.
+     * settled and the hold has been measured, once the scenarios have finished
+     * (nothing more can change), or on timeout.
      */
     private async monitorCall (
         manager: ScenarioManager,
-        options: { timeoutMs: number, transcriptStableMs: number, pollMs: number }
+        options: {
+            timeoutMs: number
+            transcriptStableMs: number
+            pollMs: number
+            isFinished: () => boolean
+        }
     ): Promise<{ transcript: string, holdMs: number | null }> {
         const start = Date.now()
 
@@ -304,6 +317,12 @@ export default class TtsSttJsScenario extends TestScenariosBuilder {
             }
 
             if (transcriptStable && holdInjected) {
+                break
+            }
+
+            // Scenarios are over (completed or failed): stop instead of polling
+            // until the timeout. A hold that was never observed stays null.
+            if (options.isFinished()) {
                 break
             }
 
