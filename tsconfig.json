@@ -26,8 +26,7 @@
     "src/**/**/*.d.ts",
     "src/types/*.d.ts",
     "dist/index.d.ts",
-    "docs/tsconfig.json",
-    "tests/ui/tsconfig.json"
+    "docs/tsconfig.json"
   ],
   "exclude": ["node_modules"]
 }

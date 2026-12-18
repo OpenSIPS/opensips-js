@@ -10,13 +10,26 @@ import QrynClient from './services/QrynClient'
 export default class CallTestScenarios extends TestScenariosBuilder {
     private qrynClient = new QrynClient('CallTestScenarios')
 
+    /**
+     * @param scenarioPath - path to the JSON scenario file; defaults to the
+     *                       SAMPLETOEXECUTE environment variable.
+     */
+    constructor (private readonly scenarioPath?: string) {
+        super()
+    }
+
     getInitialContext () {
         return {}
     }
 
     async init (): Promise<TestScenarios> {
-        // Get the sample path from environment
-        const samplePath = path.resolve(env.SAMPLETOEXECUTE)
+        const sampleFile = this.scenarioPath ?? env.SAMPLETOEXECUTE
+
+        if (!sampleFile) {
+            throw new Error('No scenario file: pass a path to CallTestScenarios or set SAMPLETOEXECUTE')
+        }
+
+        const samplePath = path.resolve(sampleFile)
 
         // Check if the file exists
         if (!fs.existsSync(samplePath)) {

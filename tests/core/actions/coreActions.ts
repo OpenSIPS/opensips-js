@@ -1,6 +1,3 @@
-import { tool } from 'ai'
-
-import type { AssertNever } from '../types/actions'
 import type { ActionContext } from './ActionContext'
 import {
     hangupPayloadSchema,
@@ -14,9 +11,10 @@ import {
 } from './schemas/runnerPayloads.schema'
 
 /**
- * SSOT action catalog (RUNNER-TASKS §5.0/§5.2): description + zod schema + execute,
- * one entry per action. Payload types are inferred from the schemas, so
- * schema↔type drift is impossible by construction.
+ * SSOT action catalog: description + zod schema + execute, one entry per
+ * action. Payload types are inferred from the schemas, so schema↔type drift is
+ * impossible by construction. A conversation driver (or anything that decides
+ * what to do next, e.g. an LLM) picks one of these actions per turn.
  */
 export const coreActions = {
     speak: {
@@ -30,7 +28,7 @@ export const coreActions = {
         execute: (input: SendDtmfPayload, ctx: ActionContext): Promise<void> => ctx.call.sendDTMF(input.digits),
     },
     hangup: {
-        description: 'End the call when the goal is reached or the conversation truly cannot progress.',
+        description: 'End the call when the conversation is finished or cannot progress.',
         params: hangupPayloadSchema,
         execute: async (input: HangupPayload, ctx: ActionContext): Promise<void> => {
             ctx.log({
@@ -48,31 +46,16 @@ export const coreActions = {
     },
 }
 
-/**
- * The same catalog exposed as an AI SDK toolset for generateText. Tools carry no
- * execute on purpose: the driver dispatches by toolName itself, so it can check
- * barge-in interruption between the LLM response and the action side effects.
- */
-export const coreActionTools = {
-    speak: tool({
-        description: coreActions.speak.description,
-        inputSchema: coreActions.speak.params,
-    }),
-    sendDtmf: tool({
-        description: coreActions.sendDtmf.description,
-        inputSchema: coreActions.sendDtmf.params,
-    }),
-    hangup: tool({
-        description: coreActions.hangup.description,
-        inputSchema: coreActions.hangup.params,
-    }),
-    wait: tool({
-        description: coreActions.wait.description,
-        inputSchema: coreActions.wait.params,
-    }),
-}
+export type CoreActionName = keyof typeof coreActions
 
-// Catalog ↔ toolset membership guard: adding an action to one object without
-// the other fails to compile, so the LLM can never silently miss an action.
-export type _ActionsMissingFromTools = AssertNever<Exclude<keyof typeof coreActions, keyof typeof coreActionTools>>
-export type _ToolsMissingFromActions = AssertNever<Exclude<keyof typeof coreActionTools, keyof typeof coreActions>>
+/**
+ * One chosen action: its name and its validated input. The field names match
+ * the tool calls of common LLM SDKs (e.g. the Vercel AI SDK), so their static
+ * tool calls can be passed through as they are.
+ */
+export type CoreActionCall = {
+    [K in CoreActionName]: {
+        toolName: K
+        input: Parameters<typeof coreActions[K]['execute']>[0]
+    }
+}[CoreActionName]

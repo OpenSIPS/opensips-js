@@ -1,0 +1,73 @@
+{
+  "name": "@opensips-js/test-core",
+  "version": "0.1.1",
+  "description": "Testing framework for SIP/WebRTC calls built on opensips-js: declarative call scenarios, programmatic call sessions, a turn-taking conversation driver, TTS/STT hooks, network impairment and WebRTC metrics.",
+  "license": "ISC",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "registry": "http://localhost:4873/",
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OpenSIPS/opensips-js.git",
+    "directory": "tests"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "smoke:turn-machine": "tsx core/conversation/turnMachine-smoke.ts",
+    "smoke:playclip": "tsx core/samples/js/playclip-smoke.ts",
+    "smoke:session": "tsx core/samples/js/session-smoke.ts",
+    "prepublishOnly": "yarn typecheck && yarn build"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "~1.9.0",
+    "@opentelemetry/auto-instrumentations-node": "^0.59.0",
+    "@opentelemetry/exporter-metrics-otlp-http": "^0.201.1",
+    "@opentelemetry/exporter-zipkin": "^2.0.1",
+    "@opentelemetry/sdk-metrics": "^2.0.1",
+    "@opentelemetry/sdk-node": "^0.201.1",
+    "dotenv": "^16.6.1",
+    "flat": "^6.0.1",
+    "jssip": "3.10.0",
+    "mustache": "^4.2.0",
+    "zod": "^4.4.3"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.49.1",
+    "playwright": ">=1.49.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.1",
+    "@types/mustache": "^4.2.6",
+    "@types/node": "^22.15.24",
+    "playwright": "1.61.1",
+    "tsup": "^8.5.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.9.3"
+  }
+}

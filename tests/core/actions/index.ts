@@ -1,4 +1,4 @@
-export { coreActions, coreActionTools } from './coreActions'
+export { coreActions, type CoreActionName, type CoreActionCall } from './coreActions'
 export type { ActionContext } from './ActionContext'
 export { audioEffectsSchema, type AudioEffects } from './schemas/audioEffects.schema'
 export {

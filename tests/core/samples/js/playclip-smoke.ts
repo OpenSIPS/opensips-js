@@ -12,7 +12,7 @@ import { chromium } from 'playwright'
 
 import WindowMethodsWorker from '../../services/WindowMethodsWorker'
 
-const DEFAULT_AUDIO = path.resolve('tests/core/sounds/audio.wav')
+const DEFAULT_AUDIO = path.resolve('core/sounds/audio.wav')
 const PLAY_MS = 1000
 const STOP_SETTLE_MS = 200
 

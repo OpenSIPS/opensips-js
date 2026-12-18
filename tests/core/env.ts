@@ -60,11 +60,12 @@ const gigapipeSchema = z.object({
  * Complete environment configuration schema
  */
 const envSchema = z.object({
-    // Application configuration
+    // Application configuration. Optional: only the JSON scenario runner
+    // (CallTestScenarios) needs it, and it can take the path as an argument instead.
     SAMPLETOEXECUTE: stringWithMessages(
         'Sample execution path is required',
         'Sample execution path must be a string'
-    ),
+    ).optional(),
     PORT: z.coerce.number({
         error: (issue) => issue.input === undefined
             ? 'Application port is required'
@@ -78,8 +79,8 @@ const envSchema = z.object({
     // Gigapipe configuration
     GIGAPIPE: gigapipeSchema.optional(),
 
-    // SIP parameters configuration
-    PARAMETERS: z.unknown()
+    // SIP parameters configuration (optional: scenarios that need it read it via getEnvContext)
+    PARAMETERS: z.unknown().optional()
 })
 
 /**

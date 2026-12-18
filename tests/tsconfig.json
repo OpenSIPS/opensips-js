@@ -1,22 +1,24 @@
 {
-  "extends": "../tsconfig.json",
   "compilerOptions": {
-    "noEmit": true,
-    "rootDir": "..",
+    "target": "es2017",
     "module": "ESNext",
     "moduleResolution": "node",
-    "skipLibCheck": true,
+    "lib": ["ES2020", "DOM"],
+    "types": ["node"],
+    "strict": false,
     "strictNullChecks": true,
-    "types": ["node"]
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "experimentalDecorators": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true
   },
   "include": [
     "core/**/*.ts",
-    "core/**/*.d.ts",
-    "voicebot/**/*.ts"
+    "core/**/*.d.ts"
   ],
   "exclude": [
-    "**/node_modules",
-    "ui",
-    "providers"
+    "node_modules",
+    "dist"
   ]
 }

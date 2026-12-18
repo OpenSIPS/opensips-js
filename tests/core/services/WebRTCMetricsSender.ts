@@ -1,6 +1,7 @@
 import { Page } from 'playwright'
 import QrynClient from './QrynClient'
-import { Metric } from 'qryn-client'
+// Sending to qryn is disabled for now (see QrynClient).
+// import { Metric } from 'qryn-client'
 import WebRTCMetricsAnalyzer from './WebRTCMetricsAnalyzer'
 
 export interface WebRTCMetricsData {
@@ -83,6 +84,14 @@ export class WebRTCMetricsSender {
 
     private async sendMetricsToQryn (metricsData: WebRTCMetricsData): Promise<void> {
         try {
+            // Sending to qryn is disabled for now (see QrynClient): the metrics are
+            // only logged. To re-enable, restore the commented block below.
+            await this.qrynClient.log('WebRTC metrics collected (sending to qryn is disabled)', {
+                totalSamples: metricsData.allStats.length,
+                connectionSuccessful: metricsData.connectionSuccessful,
+                hasAudioMetrics: !!metricsData.audioMetrics
+            })
+            /*
             const timestamp = Date.now()
             const labels = {
                 scenario_name: this.scenarioName,
@@ -170,7 +179,7 @@ export class WebRTCMetricsSender {
                 connectionSuccessful: metricsData.connectionSuccessful,
                 hasAudioMetrics: !!metricsData.audioMetrics
             })
-
+            */
         } catch (error) {
             await this.qrynClient.error('Failed to send WebRTC metrics to qryn', {
                 error: error instanceof Error ? error.message : String(error),

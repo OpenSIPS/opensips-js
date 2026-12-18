@@ -1,7 +1,7 @@
 /*******************************/
 /* BASE INTERFACES FOR ACTIONS */
 /*******************************/
-import { APIRequestContext } from 'playwright-core'
+import { APIRequestContext } from 'playwright'
 import { EventType } from './events'
 
 // Base success response - all successful responses extend this
