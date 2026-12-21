@@ -590,6 +590,11 @@ export class AudioModule {
 
         try {
             await holdPromise
+
+            if (!this.isCallActive(callId)) {
+                return
+            }
+
             this.updateCall(call)
 
             const callsInRoom = Object.values(this.extendedCalls).filter(c =>
@@ -629,6 +634,11 @@ export class AudioModule {
 
     public answerCall (callId: string) {
         const call = this.extendedCalls[callId]
+
+        if (!call) {
+            this.context.logger?.warn(`[answerCall] - No session for call ${callId}, it has already ended`)
+            return
+        }
 
         this.cancelAllOutgoingUnanswered()
         call.answer(this.sipOptions)
@@ -673,8 +683,19 @@ export class AudioModule {
     }
 
     public updateCall (value: ICall) {
+        if (!this.isCallActive(value._id)) {
+            this.context.logger?.warn(`[updateCall] - Call ${value._id} has already ended`)
+            return
+        }
+
         this.activeCalls[value._id] = simplifyCallObject(value) as ICall
         this.context.emit('changeActiveCalls', this.activeCalls)
+    }
+
+    private isCallActive (callId: string): boolean {
+        const session = this.extendedCalls[callId]
+
+        return !!session && !session.isEnded()
     }
 
     public updateRoom (value: IRoomUpdate) {
@@ -851,6 +872,11 @@ export class AudioModule {
         if (callsInCurrentRoom.length === 1) {
             Object.values(callsInCurrentRoom).forEach(async (call) => {
                 await this.setupActiveStream()
+
+                if (!this.isCallActive(call._id)) {
+                    return
+                }
+
                 const processedStream = this.activeStream
                 call.connection.getSenders()[0].replaceTrack(processedStream.getTracks()[0])
                 this.updateCall(call)
@@ -1619,6 +1645,11 @@ export class AudioModule {
         // TODO: if it answered incoming call and we are doing hangup we are getting unregistered event and sockets are reconnecting
         const call = this.extendedCalls[callId]
 
+        if (!call) {
+            this.removeOrphanedCall(callId)
+            return
+        }
+
         if (call._status === 4) {
             call.terminate({
                 status_code: 603,
@@ -2159,6 +2190,27 @@ export class AudioModule {
         this.context.emit('changeActiveCalls', this.activeCalls)
     }
 
+    /**
+     * Removes a call list entry that has no session behind it any more,
+     * so hanging such a call up still takes it off the list
+     */
+    private removeOrphanedCall (callId: string) {
+        const orphan = this.activeCalls[callId]
+
+        if (!orphan) {
+            return
+        }
+
+        this.context.logger?.warn(`[terminateCall] - No session for call ${callId}, removing it from the call list`)
+
+        this.stopVUMeter(callId)
+        this.removeCall(callId)
+
+        if (orphan.roomId !== undefined && this.activeRooms[orphan.roomId]) {
+            this.deleteRoomIfEmpty(orphan.roomId)
+        }
+    }
+
     private activeCallListRemove (call: ICall) {
         const session = this.extendedCalls[call._id]
         if (!session) return
@@ -2555,17 +2607,52 @@ export class AudioModule {
         }
     }
 
+    /**
+     * Stops what triggerAddStream started for a call that ended while it was awaiting.
+     * The microphone stream and its VU meter are shared by all calls, so they are released
+     * only when no call is left, as the 'ended' handler does.
+     */
+    private releaseStreamsOfEndedCall (callId: string) {
+        this.stopVUMeter(callId)
+
+        if (Object.keys(this.extendedCalls).length) {
+            return
+        }
+
+        this.stopVUMeter('origin')
+        this.initialStreamValue?.getTracks().forEach((track) => track.stop())
+        this.initialStreamValue = null
+    }
+
     private async triggerAddStream (event: RTCTrackEvent, call: ICall) {
         console.log(`[triggerAddStream] - For ${call._id}`)
         this.context.logger?.log(`[triggerAddStream] - For ${call._id}`)
+
+        const callEnded = () => {
+            if (this.isCallActive(call._id)) {
+                return false
+            }
+
+            this.context.logger?.log(`[triggerAddStream] - Call ${call._id} ended while its streams were being set up, stopping`)
+            this.releaseStreamsOfEndedCall(call._id)
+
+            return true
+        }
+
+        if (callEnded()) return
+
         const muteState = this.muteWhenJoin || this.isMuted
         this.setIsMuted(muteState)
 
         if (!this.initialStreamValue) {
             await this.setupStream()
+
+            if (callEnded()) return
         }
 
         const audioContext = await this.managedAudioContext.getContext()
+
+        if (callEnded()) return
 
         const processedStream = await processAudioVolume(audioContext, this.initialStreamValue, this.microphoneInputLevel * 2)
         const muteMicro = this.isMuted || this.muteWhenJoin
@@ -2576,10 +2663,19 @@ export class AudioModule {
 
         await this.setActiveStream(processedStream)
 
+        if (callEnded()) return
+
         const senders = call.connection.getSenders()
         const firstSender = senders[0]
 
-        await firstSender.replaceTrack(processedStream.getTracks()[0])
+        try {
+            await firstSender.replaceTrack(processedStream.getTracks()[0])
+        } catch (error) {
+            if (callEnded()) return
+            throw error
+        }
+
+        if (callEnded()) return
 
         const stream = new MediaStream([ event.track ])
 
@@ -2598,6 +2694,9 @@ export class AudioModule {
         }
 
         await this.setupVUMeter(stream, call._id)
+
+        if (callEnded()) return
+
         this.getCallQuality(call)
         this.updateCall(call)
 
