@@ -9,8 +9,7 @@ module.exports = {
     ],
     ignorePatterns: [
         'src/helpers/webrtcmetrics/',
-        'docs',
-        'tests/ui'
+        'docs'
     ],
     rules: {
         'space-before-blocks': 'off',
