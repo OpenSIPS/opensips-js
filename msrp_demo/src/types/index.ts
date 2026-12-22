@@ -69,6 +69,11 @@ export interface VsipAPIState {
      * this to place a "— New messages —" divider inside the open chat.
      */
     firstUnreadByConversation: ComputedRef<Record<string, string>>
+    /**
+     * Last hide failure (send failed, echo timeout, or m.error). Empty when
+     * the last hide succeeded or none has been attempted.
+     */
+    hideError: Ref<string>
 }
 
 export interface VsipAPIActions {
@@ -96,6 +101,16 @@ export interface VsipAPIActions {
     ): boolean
     editMessage (conversationRef: MSRPConversationRef, targetEventId: string, newText: string): boolean
     deleteMessage (conversationRef: MSRPConversationRef, targetEventId: string): boolean
+    hideMessage (conversationRef: MSRPConversationRef, targetEventId: string): boolean
+    tagConversation (conversationRef: MSRPConversationRef, name: string, color?: string): boolean
+    untagConversation (conversationRef: MSRPConversationRef, name: string): boolean
+    tagMessage (
+        conversationRef: MSRPConversationRef,
+        targetEventId: string,
+        name: string,
+        color?: string
+    ): boolean
+    untagMessage (conversationRef: MSRPConversationRef, targetEventId: string, name: string): boolean
     forwardMessage (
         sourceMessage: any,
         targetConversationRef: MSRPConversationRef,
@@ -133,11 +148,14 @@ export interface VsipAPIActions {
     rejectInvite (conversationRef: MSRPConversationRef): boolean
     leaveConversation (conversationRef: MSRPConversationRef): boolean
     setActiveConversation (conversationId: string | null): void
+    /** The read pointer follows the newest seen message. */
+    markSeen (conversationId: string, eventId: string): void
     requestUploadUrl (
         conversationRef: MSRPConversationRef,
         filename: string,
         mimeType: string,
-        fileSize: number
+        fileSize: number,
+        caption?: string
     ): Promise<MSRPUploadResult>
     requestFileAccess (conversationRef: MSRPConversationRef, eventId: string): Promise<string>
     uploadFile (conversationRef: MSRPConversationRef, file: File, caption?: string): Promise<MSRPUploadResult>

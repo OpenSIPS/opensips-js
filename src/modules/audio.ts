@@ -18,6 +18,7 @@ import {
     MetricAudioData,
     Probe,
     ProbeMetricInType,
+    ProbeMetricOutType,
     WebrtcMetricsConfigType
 } from '@/types/webrtcmetrics'
 import { isMobile, parseRemotePartyIdDisplayName, parseRemotePartyIdUriUser, processAudioVolume, simplifyCallObject, syncStream } from '@/helpers/audio.helper'
@@ -28,7 +29,7 @@ import { SIP_STATUS_CODE } from '@/enum/sip.status.code'
 import { IncomingAckEvent, IncomingEvent, OutgoingAckEvent, OutgoingEvent, ReInviteEvent } from 'jssip/lib/RTCSession'
 import WebRTCMetrics from '@/helpers/webrtcmetrics/metrics'
 import { filterObjectKeys } from '@/helpers/filter.helper'
-import { METRIC_KEYS_TO_INCLUDE } from '@/enum/metric.keys.to.include'
+import { METRIC_KEYS_TO_INCLUDE, METRIC_OUT_KEYS_TO_INCLUDE } from '@/enum/metric.keys.to.include'
 import vadDefaultConfig from '@/enum/vad.default.config'
 import VUMeter from '@/helpers/VUMeter'
 import OpenSIPSJS from '@/index'
@@ -39,6 +40,8 @@ const STORAGE_KEYS = {
     SELECTED_OUTPUT_DEVICE: 'OpensipsJSOutputDevice'
 }
 const CALL_STATUS_UNANSWERED = 0
+const CALL_REFRESH_ATTEMPTS = 5
+const CALL_REFRESH_RETRY_DELAY = 1000
 
 function connectTrackToStream (stream: MediaStream, additionalTrack: MediaStreamTrack) {
     const ctx = new AudioContext()
@@ -558,7 +561,7 @@ export class AudioModule {
         const call = this.extendedCalls[callId]
         if (!call) return
 
-        call._automaticHold = automatic ?? false
+        if (call.isOnHold().local === toHold) return
 
         const holdPromise = new Promise<void>((resolve, reject) => {
             const timeout = setTimeout(() => {
@@ -579,10 +582,19 @@ export class AudioModule {
             try {
                 if (toHold) {
                     this.stopSessionVad()
-                    call.hold({}, handleComplete)
-                } else {
-                    call.unhold({}, handleComplete)
                 }
+
+                const started = toHold
+                    ? call.hold({}, handleComplete)
+                    : call.unhold({}, handleComplete)
+
+                // JsSIP refused the re-INVITE, so done will never be called
+                if (!started) {
+                    handleError(new Error('Hold operation was not started'))
+                    return
+                }
+
+                call._automaticHold = automatic ?? false
             } catch (error) {
                 handleError(error)
             }
@@ -623,6 +635,42 @@ export class AudioModule {
             callId,
             toHold: false,
         })
+    }
+
+    /**
+     * Sends a re-INVITE for every answered call once the SIP socket is recovered: its
+     * Contact makes the server send in-dialog requests over the new socket. A call the
+     * server ended during the outage gets an error response, and JsSIP ends it.
+     */
+    public refreshCallsAfterReconnect () {
+        Object.values(this.extendedCalls).forEach((call) => {
+            if (call.isEstablished()) {
+                this.refreshCall(call)
+            }
+        })
+    }
+
+    private refreshCall (call: ICall, attempt = 1) {
+        if (call.isEnded()) {
+            return
+        }
+
+        const started = call.renegotiate({}, () => {
+            this.context.logger.log('Dialog refreshed for', call._remote_identity?._uri?._user)
+        })
+
+        if (started) {
+            return
+        }
+
+        // Another offer/answer is in progress, try again once it is done
+        if (attempt < CALL_REFRESH_ATTEMPTS) {
+            setTimeout(() => this.refreshCall(call, attempt + 1), CALL_REFRESH_RETRY_DELAY)
+
+            return
+        }
+
+        this.context.logger.warn('Failed to refresh dialog for', call._remote_identity?._uri?._user)
     }
 
     private cancelAllOutgoingUnanswered () {
@@ -2323,8 +2371,8 @@ export class AudioModule {
                 this.initialStreamValue = null
             }
 
-            if (this.context.isWaitingForSessionHangup() && !this.hasActiveAnsweredCalls) {
-                this.context.stopSessionAfterWaiting()
+            if (this.context.isRecoveringSessions && !this.hasActiveAnsweredCalls) {
+                this.context.stopSessionsRecovery()
             }
         })
         session.on('progress', (event: IncomingEvent | OutgoingEvent) => {
@@ -2381,8 +2429,8 @@ export class AudioModule {
                 this.initialStreamValue = null
             }
 
-            if (this.context.isWaitingForSessionHangup() && !this.hasActiveAnsweredCalls) {
-                this.context.stopSessionAfterWaiting()
+            if (this.context.isRecoveringSessions && !this.hasActiveAnsweredCalls) {
+                this.context.stopSessionsRecovery()
             }
         })
         session.on('confirmed', (event: IncomingAckEvent | OutgoingAckEvent) => {
@@ -2550,24 +2598,50 @@ export class AudioModule {
             cid: call._id
         })
 
-        const inboundKeys: Array<string> = []
+        const seenAudioKeys: Array<string> = []
         let inboundAudio: string
+        let outboundAudio: string
+
+        // RTCP-based values are null between RTCP receiver reports (~every 5s), so keep the last known ones
+        let lastRttOut: number | null = null
+        let lastJitterOut: number | null = null
+
         probe.onreport = (probe: Probe) => {
             Object.entries(probe.audio).forEach(([ key, value ]) => {
-                if (value.direction === 'inbound' && !inboundKeys.includes(key)) {
-                    inboundKeys.push(key)
+                if (seenAudioKeys.includes(key)) {
+                    return
+                }
+
+                seenAudioKeys.push(key)
+
+                if (value.direction === 'inbound') {
                     inboundAudio = key
+                } else if (value.direction === 'outbound') {
+                    outboundAudio = key
                 }
             })
 
-            const inboundAudioMetric = probe.audio[inboundAudio] as ProbeMetricInType
+            const inboundAudioMetric = probe.audio[inboundAudio] as ProbeMetricInType | undefined
+            const outboundAudioMetric = probe.audio[outboundAudio] as ProbeMetricOutType | undefined
+
+            if (outboundAudioMetric) {
+                lastRttOut = outboundAudioMetric.delta_rtt_ms_out ?? lastRttOut
+                lastJitterOut = outboundAudioMetric.delta_jitter_ms_out ?? lastJitterOut
+            }
 
             if (!inboundAudioMetric) {
                 return
             }
 
-            const metric: MetricAudioData = filterObjectKeys(inboundAudioMetric, METRIC_KEYS_TO_INCLUDE)
-            metric.callId = call._id
+            const metric: MetricAudioData = {
+                ...filterObjectKeys(inboundAudioMetric, METRIC_KEYS_TO_INCLUDE),
+                ...(outboundAudioMetric ? filterObjectKeys(outboundAudioMetric, METRIC_OUT_KEYS_TO_INCLUDE) : {}),
+                delta_rtt_ms_out: lastRttOut,
+                delta_jitter_ms_out: lastJitterOut,
+                delta_rtt_connectivity_ms: probe.data.delta_rtt_connectivity_ms,
+                callId: call._id
+            }
+
             this.setCallMetrics(metric)
         }
 
@@ -2780,7 +2854,7 @@ export class AudioModule {
             // If holdOtherCalls is true, put all other calls in the room on hold
             if (holdOtherCalls) {
                 const callsToHold = Object.values(this.extendedCalls)
-                    .filter(c => c.roomId === this.currentActiveRoomId && c._id !== call.id)
+                    .filter(c => c.roomId === this.currentActiveRoomId && c._id !== call.id && !c.isOnHold().local)
 
                 for (const otherCall of callsToHold) {
                     this.holdCall(otherCall._id, true)

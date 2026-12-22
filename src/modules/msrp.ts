@@ -9,7 +9,8 @@ import {
     MSRPMembership,
     MSRPMessageStatus,
     MSRPConversationState,
-    MSRPUploadResult
+    MSRPUploadResult,
+    MSRPTag
 } from '@/types/msrp'
 import MSRPMessage from '@/lib/msrp/message'
 import { MSRPSessionEvent } from '@/helpers/UA'
@@ -19,7 +20,8 @@ export type {
     MSRPMembership,
     MSRPMessageStatus,
     MSRPConversationState,
-    MSRPUploadResult
+    MSRPUploadResult,
+    MSRPTag
 }
 
 export const MSRP_EVT = {
@@ -29,6 +31,10 @@ export const MSRP_EVT = {
     CLOSED: 'm.conversation.closed',
     REOPEN: 'm.conversation.reopen',
     DELETE: 'm.conversation.delete',
+    MESSAGE_HIDE: 'm.message.hide',
+    CONVERSATION_TAG: 'm.conversation.tag',
+    MESSAGE_TAG: 'm.message.tag',
+    ERROR: 'm.error',
     SYNC: 'm.sync',
     UPLOAD_REQUEST: 'm.upload.request',
     UPLOAD_RESPONSE: 'm.upload.response',
@@ -58,6 +64,7 @@ export const MSRP_MESSAGE_TYPE = {
 } as const
 
 export type MSRPReactionAction = 'add' | 'remove'
+export type MSRPTagAction = 'add' | 'remove'
 
 /**
  * A conversation is addressed exclusively by its public numeric
@@ -74,6 +81,9 @@ export interface MSRPSendMessageOptions {
     /** Attribution label for a forwarded message — becomes `content.forwarded_from`. */
     forwardedFrom?: string
 }
+
+/** Max caption length after trim, matching server-side `m.upload.request` contract. */
+export const MSRP_CAPTION_MAX_LENGTH = 1024
 
 export const MSRP_STATE_MEMBER = 'm.conversation.member'
 export const MSRP_STATE_CREATE = 'm.conversation.create'
@@ -131,6 +141,69 @@ function getMessageTypeFromMime (mimeType?: string): string {
     return 'file'
 }
 
+function normalizeCaption (caption?: string): string {
+    return typeof caption === 'string' ? caption.trim() : ''
+}
+
+function assertCaptionLength (caption: string): void {
+    if (caption.length > MSRP_CAPTION_MAX_LENGTH) {
+        throw new Error(`Caption too long: ${caption.length} chars (max ${MSRP_CAPTION_MAX_LENGTH})`)
+    }
+}
+
+function normalizeTagName (name: unknown): string {
+    return typeof name === 'string' ? name.trim().toLowerCase() : ''
+}
+
+function normalizeTag (
+    raw: any,
+    fallbacks?: { added_by?: string, added_at?: number }
+): MSRPTag | null {
+    const name = normalizeTagName(raw?.name)
+    if (!name) return null
+    const tag: MSRPTag = { name }
+    if (typeof raw?.color === 'string' && raw.color) tag.color = raw.color
+    const addedBy = raw?.added_by ?? fallbacks?.added_by
+    if (typeof addedBy === 'string' && addedBy) tag.added_by = addedBy
+    const addedAt = raw?.added_at ?? fallbacks?.added_at
+    if (typeof addedAt === 'number') tag.added_at = addedAt
+    return tag
+}
+
+function normalizeTagList (raw: unknown): MSRPTag[] {
+    if (!Array.isArray(raw)) return []
+    const seen = new Set<string>()
+    const out: MSRPTag[] = []
+    for (const item of raw) {
+        const tag = normalizeTag(item)
+        if (!tag || seen.has(tag.name)) continue
+        seen.add(tag.name)
+        out.push(tag)
+    }
+    return out
+}
+
+function applyTagMutation (
+    existing: MSRPTag[] | undefined,
+    action: MSRPTagAction,
+    incoming: any,
+    actorUri?: string,
+    addedAt?: number
+): MSRPTag[] {
+    const list = Array.isArray(existing) ? [ ...existing ] : []
+    const name = normalizeTagName(incoming?.name)
+    if (!name) return list
+    if (action === 'remove') {
+        return list.filter((t) => t.name !== name)
+    }
+    if (list.some((t) => t.name === name)) return list
+    const tag = normalizeTag(incoming, {
+        added_by: actorUri,
+        added_at: addedAt
+    })
+    return tag ? [ ...list, tag ] : list
+}
+
 export class MSRPModule {
     private context: any
 
@@ -140,6 +213,8 @@ export class MSRPModule {
     private isMSRPInitializingValue: boolean | undefined
 
     private conversationsMap: Map<string, MSRPConversationState> = new Map()
+    /** Conversations the current user left: late events must not bring them back. */
+    private leftConversationIds: Set<string> = new Set()
 
     private pendingUploads: Map<string, PendingPromise<MSRPUploadResult>> = new Map()
     private pendingFileAccessRequests: Map<string, PendingPromise<string>> = new Map()
@@ -432,6 +507,58 @@ export class MSRPModule {
         }
     }
 
+    private buildHideMessageEvent (conversationId: number, targetEventId: string) {
+        return {
+            type: MSRP_EVT.MESSAGE_HIDE,
+            conversation_id: conversationId,
+            sender: this.getUserUri(),
+            origin_server_ts: Date.now(),
+            content: { target_event_id: targetEventId }
+        }
+    }
+
+    private buildConversationTagEvent (
+        conversationId: number,
+        action: MSRPTagAction,
+        name: string,
+        color?: string
+    ) {
+        const tag: { name: string, color?: string } = { name }
+        if (action === 'add' && color) tag.color = color
+        return {
+            type: MSRP_EVT.CONVERSATION_TAG,
+            conversation_id: conversationId,
+            sender: this.getUserUri(),
+            origin_server_ts: Date.now(),
+            content: {
+                action,
+                tag
+            }
+        }
+    }
+
+    private buildMessageTagEvent (
+        conversationId: number,
+        targetEventId: string,
+        action: MSRPTagAction,
+        name: string,
+        color?: string
+    ) {
+        const tag: { name: string, color?: string } = { name }
+        if (action === 'add' && color) tag.color = color
+        return {
+            type: MSRP_EVT.MESSAGE_TAG,
+            conversation_id: conversationId,
+            sender: this.getUserUri(),
+            origin_server_ts: Date.now(),
+            content: {
+                action,
+                target_event_id: targetEventId,
+                tag
+            }
+        }
+    }
+
     private buildMediaMessageEvent (conversationId: number, uploadResult: MSRPUploadResult, caption = '') {
         const messageType = uploadResult.media_type || getMessageTypeFromMime(uploadResult.mime_type)
         const attachment: Record<string, any> = {
@@ -450,7 +577,7 @@ export class MSRPModule {
             origin_server_ts: Date.now(),
             content: {
                 message_type: messageType,
-                content: caption || uploadResult.filename || '',
+                content: normalizeCaption(caption),
                 attachments: [ attachment ],
                 txn_id: generateUuid()
             }
@@ -622,6 +749,68 @@ export class MSRPModule {
     }
 
     /**
+     * Hide a message from the current agent's timeline only. Any joined
+     * SIP/assistant member may hide any `m.conversation.message` (own,
+     * others', or internal_note). There is no undo in V1.
+     */
+    public hideMessage (conversationRef: MSRPConversationRef, targetEventId: string): boolean {
+        const conversationId = this.toConversationId(conversationRef)
+        if (conversationId === null || !targetEventId) return false
+        return this.sendEvent(this.buildHideMessageEvent(conversationId, targetEventId))
+    }
+
+    /**
+     * Add a shared free-text tag to a conversation. Duplicate names on the
+     * same conversation are ignored by the server.
+     */
+    public tagConversation (
+        conversationRef: MSRPConversationRef,
+        name: string,
+        color?: string
+    ): boolean {
+        const conversationId = this.toConversationId(conversationRef)
+        const trimmed = (name ?? '').trim()
+        if (conversationId === null || !trimmed) return false
+        return this.sendEvent(this.buildConversationTagEvent(conversationId, 'add', trimmed, color))
+    }
+
+    /** Remove a conversation tag by name (compared case-insensitively). */
+    public untagConversation (conversationRef: MSRPConversationRef, name: string): boolean {
+        const conversationId = this.toConversationId(conversationRef)
+        const trimmed = (name ?? '').trim()
+        if (conversationId === null || !trimmed) return false
+        return this.sendEvent(this.buildConversationTagEvent(conversationId, 'remove', trimmed))
+    }
+
+    /**
+     * Add a shared free-text tag to a specific message. Duplicate names on
+     * the same message are ignored by the server.
+     */
+    public tagMessage (
+        conversationRef: MSRPConversationRef,
+        targetEventId: string,
+        name: string,
+        color?: string
+    ): boolean {
+        const conversationId = this.toConversationId(conversationRef)
+        const trimmed = (name ?? '').trim()
+        if (conversationId === null || !targetEventId || !trimmed) return false
+        return this.sendEvent(this.buildMessageTagEvent(conversationId, targetEventId, 'add', trimmed, color))
+    }
+
+    /** Remove a message tag by name (compared case-insensitively). */
+    public untagMessage (
+        conversationRef: MSRPConversationRef,
+        targetEventId: string,
+        name: string
+    ): boolean {
+        const conversationId = this.toConversationId(conversationRef)
+        const trimmed = (name ?? '').trim()
+        if (conversationId === null || !targetEventId || !trimmed) return false
+        return this.sendEvent(this.buildMessageTagEvent(conversationId, targetEventId, 'remove', trimmed))
+    }
+
+    /**
      * Forward the text of an existing message into another conversation.
      * The caller owns `forwardedFromLabel`; when omitted the raw sender URI
      * of the source message is used. The SDK never invents a display name.
@@ -651,6 +840,11 @@ export class MSRPModule {
         })
     }
 
+    /**
+     * Emit a client-side media `m.conversation.message`. Prefer
+     * {@link uploadFile} — with server-side media commit the server
+     * creates the timeline event after the file POST.
+     */
     public sendMediaMessage (
         conversationRef: MSRPConversationRef,
         uploadResult: MSRPUploadResult,
@@ -718,7 +912,9 @@ export class MSRPModule {
     public sendReadReceipt (conversationRef: MSRPConversationRef, lastEventId: string): boolean {
         const conversationId = this.toConversationId(conversationRef)
         if (conversationId === null || !lastEventId || !this.hasActiveSession) return false
-        return this.sendEvent(this.buildReadReceiptEvent(conversationId, lastEventId))
+        const sent = this.sendEvent(this.buildReadReceiptEvent(conversationId, lastEventId))
+        if (sent) this.setCurrentUserReadPointer(conversationId, lastEventId)
+        return sent
     }
 
     /**
@@ -733,7 +929,28 @@ export class MSRPModule {
     ): boolean {
         const conversationId = this.toConversationId(conversationRef)
         if (conversationId === null || !this.hasActiveSession) return false
-        return this.sendEvent(this.buildUnreadEvent(conversationId, lastReadEventId ?? null))
+        const sent = this.sendEvent(this.buildUnreadEvent(conversationId, lastReadEventId ?? null))
+        if (sent) this.setCurrentUserReadPointer(conversationId, lastReadEventId ?? null)
+        return sent
+    }
+
+    /** The server returns the own read pointer only on the next sync. */
+    private setCurrentUserReadPointer (conversationId: number, pointer: string | null) {
+        const conversation = this.conversationsMap.get(String(conversationId))
+        if (conversation?.currentUserLastReadMessageId === pointer) return
+        if (conversation) conversation.currentUserLastReadMessageId = pointer
+        // Also for unknown conversations: the app may have them from elsewhere.
+        this.context.emit('msrpConversationUpdated', {
+            conversation_id: conversation?.conversation_id ?? conversationId,
+            patch: { currentUserLastReadMessageId: pointer }
+        })
+    }
+
+    /** Without a known own role the server decides. */
+    private canManageConversation (conversation: MSRPConversationState | undefined): boolean {
+        if (!conversation || conversation.partial) return true
+        const myRole = conversation.currentUserRole || 'assigned'
+        return myRole === 'in_charge' || myRole === 'manager'
     }
 
     /**
@@ -748,10 +965,8 @@ export class MSRPModule {
         const conversationId = this.toConversationId(conversationRef)
         if (conversationId === null) return false
         const conversation = this.conversationsMap.get(String(conversationId))
-        if (!conversation || this.isConversationClosed(conversation)) return false
-
-        const myRole = conversation.currentUserRole || 'assigned'
-        if (myRole !== 'in_charge' && myRole !== 'manager') return false
+        if (this.isConversationClosed(conversation)) return false
+        if (!this.canManageConversation(conversation)) return false
 
         return this.sendEvent(this.buildCloseConversationEvent(conversationId, reason, cause))
     }
@@ -768,9 +983,8 @@ export class MSRPModule {
         const conversationId = this.toConversationId(conversationRef)
         if (conversationId === null) return false
         const conversation = this.conversationsMap.get(String(conversationId))
-        const myRole = conversation?.currentUserRole || 'assigned'
-        if (myRole !== 'in_charge' && myRole !== 'manager') {
-            console.warn('Not authorized to change roles (role:', myRole, ')')
+        if (!this.canManageConversation(conversation)) {
+            console.warn('Not authorized to change roles (role:', conversation?.currentUserRole, ')')
             return false
         }
         return this.sendEvent(this.buildMemberEvent(conversationId, targetUri, 'join', newRole))
@@ -783,35 +997,39 @@ export class MSRPModule {
     }
 
     public rejectInvite (conversationRef: MSRPConversationRef): boolean {
-        const conversationId = this.toConversationId(conversationRef)
-        if (conversationId === null) return false
-        const sent = this.sendEvent(this.buildMemberEvent(conversationId, this.getUserUri(), 'leave'))
-        if (sent && this.conversationsMap.delete(String(conversationId))) {
-            this.context.emit('msrpConversationRemoved', { conversation_id: conversationId })
-        }
-        return sent
+        return this.leaveAsCurrentUser(conversationRef)
     }
 
     public leaveConversation (conversationRef: MSRPConversationRef): boolean {
+        return this.leaveAsCurrentUser(conversationRef)
+    }
+
+    private leaveAsCurrentUser (conversationRef: MSRPConversationRef): boolean {
         const conversationId = this.toConversationId(conversationRef)
         if (conversationId === null) return false
         const sent = this.sendEvent(this.buildMemberEvent(conversationId, this.getUserUri(), 'leave'))
-        if (sent && this.conversationsMap.delete(String(conversationId))) {
+        if (!sent) return false
+        this.leftConversationIds.add(String(conversationId))
+        if (this.conversationsMap.delete(String(conversationId))) {
             this.context.emit('msrpConversationRemoved', { conversation_id: conversationId })
         }
-        return sent
+        return true
     }
 
     /**
      * Ask the server for a presigned upload URL. Resolves with the upload
      * metadata once the matching `m.upload.response` arrives, or rejects
      * after `uploadRequestTimeoutMs`.
+     *
+     * Optional `caption` is stored on the upload token (server-side media
+     * commit). Whitespace-only is treated as absent. Max 1024 chars after trim.
      */
     public requestUploadUrl (
         conversationRef: MSRPConversationRef,
         filename: string,
         mimeType: string,
-        fileSize: number
+        fileSize: number,
+        caption?: string
     ): Promise<MSRPUploadResult> {
         return new Promise<MSRPUploadResult>((resolve, reject) => {
             if (!this.hasActiveSession) {
@@ -825,18 +1043,30 @@ export class MSRPModule {
                 return
             }
 
+            let normalizedCaption = ''
+            try {
+                normalizedCaption = normalizeCaption(caption)
+                assertCaptionLength(normalizedCaption)
+            } catch (err) {
+                reject(err instanceof Error ? err : new Error(String(err)))
+                return
+            }
+
             const requestId = generateRequestId('upload')
+            const content: Record<string, unknown> = {
+                request_id: requestId,
+                filename,
+                mime_type: mimeType,
+                file_size: fileSize
+            }
+            if (normalizedCaption) content.caption = normalizedCaption
+
             const uploadRequest = {
                 type: MSRP_EVT.UPLOAD_REQUEST,
                 conversation_id: conversationId,
                 sender: this.getUserUri(),
                 origin_server_ts: Date.now(),
-                content: {
-                    request_id: requestId,
-                    filename,
-                    mime_type: mimeType,
-                    file_size: fileSize
-                }
+                content
             }
 
             this.pendingUploads.set(requestId, { resolve, reject })
@@ -901,8 +1131,9 @@ export class MSRPModule {
     }
 
     /**
-     * High-level helper: request a presigned URL, POST the file to it, then
-     * send the resulting media message into the conversation in one go.
+     * High-level helper: request a presigned URL and POST the file to it.
+     * The server commits the media (and optional caption) as a single
+     * `m.conversation.message` — do not send a separate text event.
      */
     public async uploadFile (
         conversationRef: MSRPConversationRef,
@@ -913,11 +1144,15 @@ export class MSRPModule {
         if (conversationId === null) throw new Error('conversation_id is required')
         if (!file) throw new Error('file is required')
 
+        const normalizedCaption = normalizeCaption(caption)
+        assertCaptionLength(normalizedCaption)
+
         const uploadMeta = await this.requestUploadUrl(
             conversationId,
             file.name,
             file.type || 'application/octet-stream',
-            file.size
+            file.size,
+            normalizedCaption
         )
 
         const formData = new FormData()
@@ -925,13 +1160,21 @@ export class MSRPModule {
 
         const response = await fetch(uploadMeta.upload_url, { method: 'POST', body: formData })
         if (!response.ok) {
-            const err: any = await response.json().catch(() => ({}))
-            throw new Error(err?.error || `Upload failed: HTTP ${response.status}`)
+            // The reason may come as { error }, { message } or plain text.
+            const body = await response.text().catch(() => '')
+            let reason = ''
+            try {
+                const parsed = JSON.parse(body)
+                reason = parsed?.error || parsed?.message || ''
+            } catch {
+                reason = body.trim().slice(0, 200)
+            }
+            throw new Error(reason
+                ? `Upload failed: HTTP ${response.status} — ${reason}`
+                : `Upload failed: HTTP ${response.status}`)
         }
 
-        const result = (await response.json()) as MSRPUploadResult
-        this.sendMediaMessage(conversationId, result, caption)
-        return result
+        return (await response.json()) as MSRPUploadResult
     }
 
     private processIncomingMSRPMessage (msg: any) {
@@ -973,6 +1216,18 @@ export class MSRPModule {
                 break
             case MSRP_EVT.DELETE:
                 this.handleIncomingMessageDelete(event)
+                break
+            case MSRP_EVT.MESSAGE_HIDE:
+                this.handleIncomingMessageHide(event)
+                break
+            case MSRP_EVT.CONVERSATION_TAG:
+                this.handleIncomingConversationTag(event)
+                break
+            case MSRP_EVT.MESSAGE_TAG:
+                this.handleIncomingMessageTag(event)
+                break
+            case MSRP_EVT.ERROR:
+                this.handleIncomingError(event)
                 break
             case MSRP_EVT.REACTION:
                 this.handleIncomingReaction(event)
@@ -1052,6 +1307,7 @@ export class MSRPModule {
                 messagesByConversation[String(conv.conversation_id)] = historicalMessages
             }
 
+            this.leftConversationIds.delete(key)
             this.upsertConversationState(key, {
                 conversation_id: conv.conversation_id,
                 creator: creator ?? null,
@@ -1063,7 +1319,8 @@ export class MSRPModule {
                 state_events: stateEvents,
                 created_at: created_at || Date.now(),
                 updated_at: updated_at || Date.now(),
-                status: conv.status
+                status: conv.status,
+                tags: normalizeTagList(conv.tags)
             })
         })
 
@@ -1079,6 +1336,7 @@ export class MSRPModule {
 
         if (this.conversationsMap.has(conversationId)) return
 
+        this.leftConversationIds.delete(conversationId)
         const userUri = this.getUserUri()
         this.upsertConversationState(conversationId, {
             conversation_id: event.conversation_id,
@@ -1089,7 +1347,8 @@ export class MSRPModule {
             state_events: { [MSRP_STATE_CREATE]: { '': event } },
             created_at: event.origin_server_ts || Date.now(),
             updated_at: event.origin_server_ts || Date.now(),
-            currentUserStatus: 'join'
+            currentUserStatus: 'join',
+            tags: []
         })
         this.context.emit('msrpConversationCreated', {
             conversation: this.snapshotConversation(this.conversationsMap.get(conversationId)!)
@@ -1100,11 +1359,14 @@ export class MSRPModule {
         const conversationId = this.conversationIdOf(event)
         if (!conversationId) return
 
-        const conversation = this.conversationsMap.get(conversationId)
+        const relatesTo = event.content?.[MSRP_RELATION.RELATES_TO]
+        const isEdit = relatesTo?.rel_type === MSRP_RELATION.REPLACE && !!relatesTo.event_id
+        if (!isEdit && !messageHasContent(event.content)) return
+
+        const conversation = this.ensureConversation(conversationId, event)
         if (!conversation) return
 
-        const relatesTo = event.content?.[MSRP_RELATION.RELATES_TO]
-        if (relatesTo?.rel_type === MSRP_RELATION.REPLACE && relatesTo.event_id) {
+        if (isEdit) {
             const newContent = event.content?.[MSRP_RELATION.NEW_CONTENT] ?? { content: event.content?.content }
             conversation.updated_at = event.origin_server_ts || Date.now()
             this.context.emit('msrpMessageEdited', {
@@ -1116,8 +1378,6 @@ export class MSRPModule {
             })
             return
         }
-
-        if (!messageHasContent(event.content)) return
 
         conversation.updated_at = event.origin_server_ts || Date.now()
 
@@ -1146,11 +1406,117 @@ export class MSRPModule {
         })
     }
 
+    private handleIncomingMessageHide (event: any) {
+        const conversationId = this.conversationIdOf(event)
+        if (!conversationId) return
+        const targetEventId = event.content?.target_event_id
+        if (!targetEventId) return
+
+        const updatedAt = event.origin_server_ts || Date.now()
+        const conversation = this.conversationsMap.get(conversationId)
+        if (conversation) conversation.updated_at = updatedAt
+
+        this.context.emit('msrpMessageHidden', {
+            conversation_id: conversation?.conversation_id ?? Number(conversationId),
+            eventId: targetEventId,
+            updatedAt
+        })
+    }
+
+    private handleIncomingConversationTag (event: any) {
+        const conversationId = this.conversationIdOf(event)
+        if (!conversationId) return
+        const action: MSRPTagAction = event.content?.action === 'remove' ? 'remove' : 'add'
+        const tagRaw = event.content?.tag
+        const normalized = normalizeTag(
+            tagRaw,
+            {
+                added_by: event.content?.actor_uri || event.sender,
+                added_at: event.origin_server_ts
+            }
+        )
+        if (!normalized) return
+
+        const updatedAt = event.origin_server_ts || Date.now()
+        const actorUri = event.content?.actor_uri || event.sender || ''
+        const conversation = this.conversationsMap.get(conversationId)
+        if (conversation) {
+            conversation.tags = applyTagMutation(
+                conversation.tags,
+                action,
+                tagRaw,
+                actorUri,
+                updatedAt
+            )
+            conversation.updated_at = updatedAt
+            this.context.emit('msrpConversationUpdated', {
+                conversation_id: conversation.conversation_id,
+                patch: {
+                    tags: conversation.tags,
+                    updated_at: conversation.updated_at
+                }
+            })
+        }
+
+        this.context.emit('msrpConversationTagged', {
+            conversation_id: conversation?.conversation_id ?? Number(conversationId),
+            action,
+            tag: normalized,
+            actorUri,
+            updatedAt
+        })
+    }
+
+    private handleIncomingMessageTag (event: any) {
+        const conversationId = this.conversationIdOf(event)
+        if (!conversationId) return
+        const targetEventId = event.content?.target_event_id
+        const action: MSRPTagAction = event.content?.action === 'remove' ? 'remove' : 'add'
+        const tagRaw = event.content?.tag
+        const normalized = normalizeTag(
+            tagRaw,
+            {
+                added_by: event.content?.actor_uri || event.sender,
+                added_at: event.origin_server_ts
+            }
+        )
+        if (!targetEventId || !normalized) return
+
+        const updatedAt = event.origin_server_ts || Date.now()
+        const actorUri = event.content?.actor_uri || event.sender || ''
+        const conversation = this.conversationsMap.get(conversationId)
+        if (conversation) conversation.updated_at = updatedAt
+
+        this.context.emit('msrpMessageTagged', {
+            conversation_id: conversation?.conversation_id ?? Number(conversationId),
+            eventId: targetEventId,
+            action,
+            tag: normalized,
+            actorUri,
+            updatedAt
+        })
+    }
+
+    private handleIncomingError (event: any) {
+        const conversationId = this.conversationIdOf(event)
+        const error =
+            event.content?.error ||
+            event.content?.code ||
+            event.content?.reason ||
+            event.error ||
+            'unknown'
+        this.context.emit('msrpError', {
+            conversation_id: conversationId ? Number(conversationId) : event.conversation_id,
+            error: String(error),
+            event
+        })
+    }
+
     private handleIncomingConversationReopen (event: any) {
         const conversationId = this.conversationIdOf(event)
         if (!conversationId) return
 
-        const conversation = this.conversationsMap.get(conversationId)
+        const conversation = this.ensureConversation(conversationId, event)
         if (!conversation) return
 
         if (conversation.state_events?.[MSRP_STATE_CLOSED]) {
@@ -1184,7 +1550,7 @@ export class MSRPModule {
         const conversationId = this.conversationIdOf(event)
         if (!conversationId) return
 
-        const conversation = this.conversationsMap.get(conversationId)
+        const conversation = this.ensureConversation(conversationId, event)
         if (!conversation) return
 
         if (!conversation.state_events) conversation.state_events = {}
@@ -1283,7 +1649,8 @@ export class MSRPModule {
                 state_events: {},
                 created_at: event.origin_server_ts || Date.now(),
                 updated_at: event.origin_server_ts || Date.now(),
-                currentUserStatus: null
+                currentUserStatus: null,
+                tags: []
             }
             this.conversationsMap.set(conversationId, conversation)
         }
@@ -1301,6 +1668,7 @@ export class MSRPModule {
             conversation.members.add(state_key)
             conversation.memberRoles.set(state_key, role)
             if (isCurrentUser) {
+                this.leftConversationIds.delete(conversationId)
                 conversation.currentUserStatus = 'join'
                 conversation.currentUserRole = role
                 const pointer = this.readLastReadEventIdFromMemberContent(content)
@@ -1314,10 +1682,12 @@ export class MSRPModule {
             if (isCurrentUser) {
                 conversation.currentUserStatus = 'leave'
                 this.conversationsMap.delete(conversationId)
+                this.leftConversationIds.add(conversationId)
                 removedSelf = true
             }
         } else if (membership === 'invite') {
             if (!isCurrentUser) return
+            this.leftConversationIds.delete(conversationId)
             conversation.currentUserStatus = 'invite'
             conversation.memberRoles.set(state_key, role)
         }
@@ -1395,6 +1765,46 @@ export class MSRPModule {
         this.conversationsMap.set(key, { ...data })
     }
 
+    /** Conversation of an incoming event; one missing from the map gets a minimal `partial` state. */
+    private ensureConversation (conversationId: string, event: any): MSRPConversationState | null {
+        const existing = this.conversationsMap.get(conversationId)
+        if (existing) return existing
+        if (this.leftConversationIds.has(conversationId)) return null
+
+        const userUri = this.getUserUri()
+        const members = new Set<string>()
+        const memberRoles = new Map<string, MSRPMemberRole>()
+        if (userUri) {
+            members.add(userUri)
+            memberRoles.set(userUri, 'assigned')
+        }
+        const sender = typeof event.sender === 'string' ? event.sender : ''
+        if (sender && this.extractSipUser(sender) !== this.extractSipUser(userUri)) {
+            members.add(sender)
+            memberRoles.set(sender, 'assigned')
+        }
+
+        const ts = event.origin_server_ts || Date.now()
+        const conversation: MSRPConversationState = {
+            conversation_id: this.toConversationId(conversationId) ?? event.conversation_id,
+            creator: null,
+            members,
+            memberRoles,
+            currentUserRole: 'assigned',
+            currentUserStatus: 'join',
+            state_events: {},
+            created_at: ts,
+            updated_at: ts,
+            tags: [],
+            partial: true
+        }
+        this.conversationsMap.set(conversationId, conversation)
+        this.context.emit('msrpConversationCreated', {
+            conversation: this.snapshotConversation(conversation)
+        })
+        return conversation
+    }
+
     private toConversationId (ref: MSRPConversationRef | null | undefined): number | null {
         if (ref === null || ref === undefined) return null
         if (typeof ref === 'number') return Number.isFinite(ref) ? ref : null
@@ -1412,7 +1822,8 @@ export class MSRPModule {
             ...c,
             members: new Set(c.members),
             memberRoles: new Map(c.memberRoles),
-            state_events: { ...c.state_events }
+            state_events: { ...c.state_events },
+            tags: Array.isArray(c.tags) ? c.tags.map((t) => ({ ...t })) : []
         }
     }
 
